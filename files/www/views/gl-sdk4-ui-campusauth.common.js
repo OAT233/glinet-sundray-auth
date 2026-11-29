@@ -802,7 +802,7 @@
       ]) : null;
 
       return h("div", { staticClass: "ca-page" }, [
-        h("gl-title", { attrs: { title: "校园网自动登录" } }),
+        h("gl-title", { attrs: { title: "自动认证" } }),
         overviewCard,
         configCard,
         logCard,

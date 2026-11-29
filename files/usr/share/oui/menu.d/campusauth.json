@@ -1,7 +1,7 @@
 {
   "index": 110,
   "view": "campusauth",
-  "title": "校园网自动登录",
+  "title": "自动认证",
   "level": 2,
   "parent": "applications",
   "parent_icon": "application",
