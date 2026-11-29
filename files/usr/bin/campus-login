@@ -1,0 +1,468 @@
+#!/usr/bin/env python3
+import argparse
+import fcntl
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+CONF_PATH = "/etc/campus_auth.conf"
+STATE_PATH = "/etc/campus_portal_state.json"
+LOCK_PATH = "/var/run/campus-login.lock"
+LOG_PATH = "/tmp/campus-login.log"
+MAX_LOG_BYTES = 100 * 1024
+
+DEFAULT_CHECK_URL = "http://www.msftconnecttest.com/connecttest.txt"
+DEFAULT_EXPECTED_BODY = "Microsoft Connect Test"
+DEFAULT_XC = "?x=1234567890123456789012345678901234&c=12345678"
+DESKTOP_UA = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+)
+
+ERR_MSG_MAP = {
+    "0": "认证成功",
+    "1": "用户名或密码错误",
+    "2": "当前终端未被授权接入",
+    "3": "服务器内部错误",
+    "4": "请求超时",
+    "5": "终端已有用户登录",
+    "6": "用户不存在",
+    "7": "用户已停用",
+    "8": "用户已过期",
+    "9": "尝试登录次数过多，请稍后再试",
+    "20": "注销失败",
+    "21": "当前网页已过期",
+    "24": "无法定位终端MAC信息",
+    "39": "RADIUS认证失败",
+    "101": "WLAN限制了账户登录终端数量",
+    "103": "用户被流量/时长配额策略拒绝登录",
+    "104": "用户名与IP绑定失败",
+    "105": "有线认证策略限制了账户的可登录终端数量",
+    "114": "认证失败，请稍候重试",
+    "153": "用户名或密码错误或未激活",
+    "998": "用户已被加入黑名单",
+    "999": "用户名或密码错误",
+}
+
+
+def log(msg: str, verbose: bool = False) -> None:
+    ts = time.strftime("%Y-%m-%d %H:%M:%S")
+    line = f"[{ts}] {msg}"
+    if verbose:
+        print(line, flush=True)
+    try:
+        if os.path.exists(LOG_PATH) and os.path.getsize(LOG_PATH) > MAX_LOG_BYTES:
+            with open(LOG_PATH, "rb") as f:
+                f.seek(-MAX_LOG_BYTES // 2, os.SEEK_END)
+                tail = f.read()
+            with open(LOG_PATH, "wb") as f:
+                f.write(tail)
+        with open(LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
+    try:
+        subprocess.run(
+            ["logger", "-t", "campus-login", msg],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+        )
+    except Exception:
+        pass
+
+
+def load_config(path: str = CONF_PATH) -> dict:
+    cfg = {
+        "ENABLED": "1",
+        "USERNAME": "",
+        "PASSWORD": "",
+        "CHECK_URL": DEFAULT_CHECK_URL,
+        "EXPECTED_BODY": DEFAULT_EXPECTED_BODY,
+        "TIMEOUT": "8",
+    }
+    if not os.path.exists(path):
+        return cfg
+    with open(path, "r", encoding="utf-8") as f:
+        for raw in f:
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            v = v.strip()
+            if len(v) >= 2 and ((v[0] == '"' and v[-1] == '"') or (v[0] == "'" and v[-1] == "'")):
+                v = v[1:-1]
+            cfg[k] = v
+    return cfg
+
+
+def load_portal_state() -> dict:
+    if not os.path.exists(STATE_PATH):
+        return {}
+    try:
+        with open(STATE_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_portal_state(portal_url: str, login_url: str, url_para: dict) -> None:
+    parsed = urllib.parse.urlsplit(portal_url)
+    base_dir = parsed.path.rsplit("/", 1)[0] + "/"
+    portal_base = f"{parsed.scheme}://{parsed.netloc}{base_dir}"
+    state = {
+        "portal_base": portal_base,
+        "portal_url": portal_url,
+        "login_url": login_url,
+        "url_para": url_para,
+        "updated_at": int(time.time()),
+    }
+    state_dir = os.path.dirname(STATE_PATH) or "/etc"
+    fd, tmp_path = tempfile.mkstemp(prefix=".campus_state.", dir=state_dir)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(state, f, ensure_ascii=False, indent=2)
+        os.replace(tmp_path, STATE_PATH)
+        os.chmod(STATE_PATH, 0o600)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+
+
+def get_source_ip_for(host: str, port: int) -> str:
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect((host, port))
+        return s.getsockname()[0]
+    except Exception:
+        return ""
+    finally:
+        s.close()
+
+
+def rsa_encrypt(plaintext: str, n_hex: str, e_hex: str) -> str:
+    n = int(n_hex, 16)
+    e = int(e_hex, 16)
+    k = (n.bit_length() + 7) // 8
+    data = plaintext.encode("utf-8")
+    pad_len = k - len(data) - 3
+    if pad_len < 8:
+        raise ValueError("Message too long for RSA")
+    padding = bytearray()
+    while len(padding) < pad_len:
+        b = os.urandom(1)
+        if b[0] != 0:
+            padding.append(b[0])
+    em = b"\x00\x02" + bytes(padding) + b"\x00" + data
+    m = int.from_bytes(em, "big")
+    c = pow(m, e, n)
+    h = format(c, "x")
+    if len(h) & 1:
+        h = "0" + h
+    return h
+
+
+def parse_url_params(url: str) -> dict:
+    parsed = urllib.parse.urlsplit(url)
+    search = "?" + parsed.query if parsed.query else ""
+    idx = search.find("url_id")
+    if idx > 0:
+        prefix = search[:idx]
+        suffix = search[idx:]
+        if "?" in suffix:
+            suffix = suffix.replace("?", "&", 1)
+        search = prefix + suffix
+    params = {}
+    if "?" in search:
+        qs = search[search.find("?") + 1 :]
+        for pair in qs.split("&"):
+            if "=" in pair:
+                k, v = pair.split("=", 1)
+                params[k] = v.replace("#", "")
+    return params
+
+
+def build_opener() -> urllib.request.OpenerDirector:
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def probe_network(check_url: str, expected_body: str, timeout: float):
+    opener = build_opener()
+    req = urllib.request.Request(
+        check_url,
+        headers={
+            "User-Agent": DESKTOP_UA,
+            "Cache-Control": "no-cache",
+            "Pragma": "no-cache",
+        },
+    )
+    with opener.open(req, timeout=timeout) as resp:
+        final_url = resp.geturl()
+        body = resp.read().decode("utf-8", errors="replace")
+        status = resp.status
+    if status == 200 and expected_body in body:
+        return "online", final_url, body
+    return "portal", final_url, body
+
+
+def do_portal_login(portal_url: str, portal_html: str, username: str, password: str, timeout: float):
+    m_key = re.search(r"rsa_public_key\s*=\s*['\"]([0-9a-fA-F]+)['\"]", portal_html)
+    m_exp = re.search(r"rsa_public_key_exponent\s*=\s*['\"]([0-9a-fA-F]+)['\"]", portal_html)
+    if not m_key or not m_exp:
+        raise RuntimeError(f"未在认证页面找到 RSA 公钥 (url={portal_url})")
+
+    n_hex = m_key.group(1)
+    e_hex = m_exp.group(1)
+
+    m_xc = re.search(r"[?&](x=[^&]*&c=[^&]*)", portal_url, re.IGNORECASE)
+    urlparams = ("?" + m_xc.group(1)) if m_xc else DEFAULT_XC
+    login_url = urllib.parse.urljoin(portal_url, "login.cgi" + urlparams)
+    url_para = parse_url_params(portal_url)
+
+    payload = {
+        "opr": "login",
+        "url_para": url_para,
+        "formType": "account",
+        "data": {
+            "portal_subtype": "account",
+            "user_name": rsa_encrypt(username.strip(), n_hex, e_hex),
+            "password": rsa_encrypt(password, n_hex, e_hex),
+        },
+    }
+    raw_body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+    opener = build_opener()
+    req = urllib.request.Request(
+        login_url,
+        data=raw_body,
+        method="POST",
+        headers={
+            "User-Agent": DESKTOP_UA,
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/javascript, */*; q=0.01",
+            "X-Requested-With": "XMLHttpRequest",
+            "Referer": portal_url,
+        },
+    )
+    with opener.open(req, timeout=timeout) as resp:
+        resp_text = resp.read().decode("utf-8", errors="replace")
+
+    try:
+        result = json.loads(resp_text)
+    except json.JSONDecodeError:
+        raise RuntimeError(f"登录接口返回非 JSON 内容: {resp_text[:200]}")
+
+    return login_url, url_para, result
+
+
+def do_portal_logout(timeout: float, check_url: str, expected_body: str, verbose: bool) -> int:
+    state = load_portal_state()
+    portal_base = state.get("portal_base", "")
+    url_para = dict(state.get("url_para") or {})
+    if not portal_base or not url_para:
+        log("缺少已保存的校园网认证上下文，无法执行注销（请先完成一次登录）", verbose=verbose)
+        return 1
+
+    # Update userip dynamically in case DHCP IP changed since last login
+    parsed_base = urllib.parse.urlsplit(portal_base)
+    host = parsed_base.hostname or ""
+    port = parsed_base.port or (443 if parsed_base.scheme == "https" else 80)
+    if host:
+        current_ip = get_source_ip_for(host, port)
+        if current_ip and "userip" in url_para:
+            url_para["userip"] = current_ip
+
+    # Strip old wlan_tstamp so portal redirects with a fresh timestamp
+    query_items = [(k, v) for k, v in url_para.items() if k != "wlan_tstamp"]
+    qs = "&".join(f"{k}={v}" for k, v in query_items)
+    logout_page_url = urllib.parse.urljoin(portal_base, "logout.html") + ("?" + qs if qs else "")
+
+    opener = build_opener()
+    fresh_url = logout_page_url
+    fresh_params = dict(url_para)
+    try:
+        req_page = urllib.request.Request(
+            logout_page_url,
+            headers={"User-Agent": DESKTOP_UA, "Cache-Control": "no-cache"},
+        )
+        with opener.open(req_page, timeout=timeout) as resp:
+            fresh_url = resp.geturl()
+            _ = resp.read()
+        parsed_fresh = parse_url_params(fresh_url)
+        if parsed_fresh:
+            fresh_params = parsed_fresh
+    except Exception as e:
+        log(f"刷新注销页时间戳失败，将使用缓存参数继续注销: {e}", verbose=verbose)
+
+    m_xc = re.search(r"[?&](x=[^&]*&c=[^&]*)", fresh_url, re.IGNORECASE)
+    urlparams = ("?" + m_xc.group(1)) if m_xc else DEFAULT_XC
+    logoff_url = urllib.parse.urljoin(portal_base, "login.cgi" + urlparams)
+
+    payload = {
+        "opr": "logoff",
+        "url_para": fresh_params,
+    }
+    raw_body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+    log(f"正在向校园网发送登出请求 (ip={fresh_params.get('userip', '-')}, url={logoff_url.split('?')[0]})", verbose=verbose)
+    try:
+        req_off = urllib.request.Request(
+            logoff_url,
+            data=raw_body,
+            method="POST",
+            headers={
+                "User-Agent": DESKTOP_UA,
+                "Content-Type": "application/json",
+                "Accept": "application/json, text/javascript, */*; q=0.01",
+                "X-Requested-With": "XMLHttpRequest",
+                "Referer": fresh_url,
+            },
+        )
+        with opener.open(req_off, timeout=timeout) as resp:
+            resp_text = resp.read().decode("utf-8", errors="replace").strip()
+    except Exception as e:
+        log(f"发送登出请求异常: {e}", verbose=verbose)
+        return 1
+
+    parsed_resp = {}
+    if resp_text:
+        try:
+            parsed_resp = json.loads(resp_text)
+        except json.JSONDecodeError:
+            parsed_resp = {"raw": resp_text[:200]}
+
+    time.sleep(1)
+    try:
+        verify_state, _, _ = probe_network(check_url, expected_body, timeout)
+    except Exception:
+        verify_state = "portal"
+
+    if verify_state != "online":
+        log(f"校园网登出成功，当前连接已下线 (resp={json.dumps(parsed_resp, ensure_ascii=False)})", verbose=verbose)
+        return 0
+
+    success_flag = parsed_resp.get("success") in (True, "true", "True")
+    if success_flag:
+        log(f"登出接口返回成功，但外网仍可达（可能存在其他上游网络或下线有数秒延迟）", verbose=verbose)
+        return 0
+
+    msg_code = str(parsed_resp.get("msg", ""))
+    err_desc = ERR_MSG_MAP.get(msg_code, "")
+    log(f"校园网登出未生效 (msg={msg_code} {err_desc}, resp={json.dumps(parsed_resp, ensure_ascii=False)})", verbose=verbose)
+    return 1
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="GL.iNet OpenWrt 校园网自动登录脚本")
+    parser.add_argument("--status", action="store_true", help="仅检测当前网络/认证状态")
+    parser.add_argument("--logout", action="store_true", help="主动登出当前校园网会话")
+    parser.add_argument("--force", action="store_true", help="忽略 ENABLED=0 开关，强制执行一次检测/登录")
+    parser.add_argument("--verbose", "-v", action="store_true", help="输出详细日志到终端")
+    parser.add_argument("--config", default=CONF_PATH, help="配置文件路径")
+    args = parser.parse_args()
+
+    cfg = load_config(args.config)
+    timeout = float(cfg.get("TIMEOUT", "8") or "8")
+    check_url = cfg.get("CHECK_URL", DEFAULT_CHECK_URL)
+    expected_body = cfg.get("EXPECTED_BODY", DEFAULT_EXPECTED_BODY)
+
+    if args.status:
+        try:
+            state, final_url, html = probe_network(check_url, expected_body, timeout)
+            if state == "online":
+                print("STATUS: ONLINE (已联网，无需认证)")
+                return 0
+            has_rsa = bool(re.search(r"rsa_public_key\s*=", html))
+            print("STATUS: PORTAL_REQUIRED (检测到认证重定向)")
+            print(f"PORTAL_URL: {final_url}")
+            print(f"RSA_FOUND: {has_rsa}")
+            return 2
+        except Exception as e:
+            print(f"STATUS: ERROR ({e})")
+            return 1
+
+    lock_fd = open(LOCK_PATH, "w")
+    try:
+        fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        if args.verbose:
+            print("另一个 campus-login 进程正在运行，跳过")
+        return 0
+
+    try:
+        if args.logout:
+            return do_portal_logout(timeout, check_url, expected_body, verbose=args.verbose)
+
+        if not args.force and cfg.get("ENABLED", "1") != "1":
+            if args.verbose:
+                print("自动登录已禁用 (ENABLED != 1)")
+            return 0
+
+        try:
+            state, final_url, html = probe_network(check_url, expected_body, timeout)
+        except Exception as e:
+            log(f"网络探测失败: {e}", verbose=args.verbose)
+            return 1
+
+        if state == "online":
+            if args.verbose:
+                print("当前已正常联网，无需登录。")
+            return 0
+
+        username = cfg.get("USERNAME", "").strip()
+        password = cfg.get("PASSWORD", "")
+        if not username or not password:
+            log("检测到需要校园网认证，但 /etc/campus_auth.conf 尚未配置账号密码", verbose=args.verbose)
+            return 3
+
+        log(f"检测到校园网认证页面，开始自动登录 (user={username}, portal={final_url.split('?')[0]})", verbose=args.verbose)
+        try:
+            login_url, url_para, result = do_portal_login(final_url, html, username, password, timeout)
+        except Exception as e:
+            log(f"登录请求异常: {e}", verbose=args.verbose)
+            return 1
+
+        save_portal_state(final_url, login_url, url_para)
+
+        success = result.get("success") in (True, "true", "True")
+        msg_code = str(result.get("msg", ""))
+        err_desc = ERR_MSG_MAP.get(msg_code, "")
+
+        if success or msg_code == "0":
+            log(f"校园网认证成功 (msg={msg_code}, url={login_url.split('?')[0]})", verbose=args.verbose)
+            time.sleep(1)
+            try:
+                verify_state, _, _ = probe_network(check_url, expected_body, timeout)
+                if verify_state == "online":
+                    log("外网连通性校验通过！", verbose=args.verbose)
+                else:
+                    log("认证返回成功，但外网校验仍被重定向（可能需要数秒生效）", verbose=args.verbose)
+            except Exception as e:
+                log(f"外网校验异常: {e}", verbose=args.verbose)
+            return 0
+        else:
+            log(f"校园网认证失败 (msg={msg_code} {err_desc}, raw={json.dumps(result, ensure_ascii=False)})", verbose=args.verbose)
+            return 1
+    finally:
+        try:
+            fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
+            lock_fd.close()
+        except Exception:
+            pass
+
+
+if __name__ == "__main__":
+    sys.exit(main())

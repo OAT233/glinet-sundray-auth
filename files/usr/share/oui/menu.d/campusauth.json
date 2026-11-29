@@ -1,0 +1,12 @@
+{
+  "index": 110,
+  "view": "campusauth",
+  "title": "校园网自动登录",
+  "level": 2,
+  "parent": "applications",
+  "parent_icon": "application",
+  "parent_index": 55,
+  "show_mode": [
+    "router"
+  ]
+}

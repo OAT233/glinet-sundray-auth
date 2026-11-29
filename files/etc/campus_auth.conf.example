@@ -1,0 +1,14 @@
+# 校园网自动登录配置文件示例 (部署后位于 /etc/campus_auth.conf，权限 600)
+# 建议直接在路由器管理后台「应用程序 -> 校园网自动登录」中填写
+
+# 1=启用自动登录, 0=暂停自动登录
+ENABLED=1
+
+# 校园网账号与密码
+USERNAME=""
+PASSWORD=""
+
+# 外网连通性检测地址（一般无需修改）
+CHECK_URL="http://www.msftconnecttest.com/connecttest.txt"
+EXPECTED_BODY="Microsoft Connect Test"
+TIMEOUT=8

@@ -1,0 +1,8 @@
+#!/bin/sh
+# 当路由器 WAN / 无线中继接口上线时自动触发校园网登录
+[ "$ACTION" = "ifup" ] || exit 0
+case "$INTERFACE" in
+    lo|lan|guest|tailscale*) exit 0 ;;
+esac
+
+(sleep 3 && /usr/bin/campus-login) >/dev/null 2>&1 &

@@ -1,0 +1,6 @@
+.DS_Store
+*.log
+*.tar
+*.tar.gz
+files/etc/campus_auth.conf
+files/etc/campus_portal_state.json

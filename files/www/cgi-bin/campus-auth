@@ -1,0 +1,260 @@
+#!/usr/bin/env python3
+import json
+import os
+import subprocess
+import sys
+import tempfile
+
+CONF_PATH = "/etc/campus_auth.conf"
+LOG_PATH = "/tmp/campus-login.log"
+LOGIN_BIN = "/usr/bin/campus-login"
+
+DEFAULTS = {
+    "ENABLED": "1",
+    "USERNAME": "",
+    "PASSWORD": "",
+    "CHECK_URL": "http://www.msftconnecttest.com/connecttest.txt",
+    "EXPECTED_BODY": "Microsoft Connect Test",
+    "TIMEOUT": "8",
+}
+
+
+def respond(payload: dict, status: str = "200 OK") -> None:
+    body = json.dumps(payload, ensure_ascii=False)
+    sys.stdout.write(f"Status: {status}\r\n")
+    sys.stdout.write("Content-Type: application/json; charset=utf-8\r\n")
+    sys.stdout.write("Cache-Control: no-store\r\n\r\n")
+    sys.stdout.write(body)
+    sys.stdout.flush()
+
+
+def load_config() -> dict:
+    cfg = dict(DEFAULTS)
+    if not os.path.exists(CONF_PATH):
+        return cfg
+    try:
+        with open(CONF_PATH, "r", encoding="utf-8") as f:
+            for raw in f:
+                line = raw.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k = k.strip()
+                v = v.strip()
+                if len(v) >= 2 and ((v[0] == '"' and v[-1] == '"') or (v[0] == "'" and v[-1] == "'")):
+                    v = v[1:-1]
+                cfg[k] = v
+    except OSError:
+        pass
+    return cfg
+
+
+def sanitize_single_line(val: str) -> str:
+    return str(val).replace("\r", "").replace("\n", "")
+
+
+def save_config(data: dict) -> dict:
+    enabled = "1" if data.get("enabled", True) else "0"
+    username = sanitize_single_line(data.get("username", "")).strip()
+    password = sanitize_single_line(data.get("password", ""))
+    check_url = sanitize_single_line(data.get("check_url", DEFAULTS["CHECK_URL"])).strip() or DEFAULTS["CHECK_URL"]
+    expected_body = sanitize_single_line(data.get("expected_body", DEFAULTS["EXPECTED_BODY"])).strip() or DEFAULTS["EXPECTED_BODY"]
+
+    try:
+        timeout_val = int(data.get("timeout", 8))
+    except (TypeError, ValueError):
+        timeout_val = 8
+    timeout_val = max(3, min(30, timeout_val))
+
+    if not (check_url.startswith("http://") or check_url.startswith("https://")):
+        raise ValueError("检测地址必须以 http:// 或 https:// 开头")
+
+    content = (
+        "# 校园网自动登录配置文件 (GL.iNet OpenWrt)\n"
+        "# 可通过路由器管理后台或 SSH 修改\n\n"
+        f"ENABLED={enabled}\n"
+        f'USERNAME="{username.replace(chr(34), "")}"\n'
+        f'PASSWORD="{password.replace(chr(34), "")}"\n'
+        f'CHECK_URL="{check_url.replace(chr(34), "")}"\n'
+        f'EXPECTED_BODY="{expected_body.replace(chr(34), "")}"\n'
+        f"TIMEOUT={timeout_val}\n"
+    )
+
+    conf_dir = os.path.dirname(CONF_PATH) or "/etc"
+    fd, tmp_path = tempfile.mkstemp(prefix=".campus_auth.", dir=conf_dir)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+        os.replace(tmp_path, CONF_PATH)
+        os.chmod(CONF_PATH, 0o600)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+    return load_config()
+
+
+def get_status() -> dict:
+    try:
+        proc = subprocess.run(
+            [LOGIN_BIN, "--status"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        out = (proc.stdout or proc.stderr or "").strip()
+        if proc.returncode == 0:
+            state = "online"
+            label = "已联网"
+        elif proc.returncode == 2:
+            state = "portal"
+            label = "待认证"
+        else:
+            state = "error"
+            label = "检测异常"
+        return {"state": state, "label": label, "detail": out}
+    except Exception as e:
+        return {"state": "error", "label": "检测超时", "detail": str(e)}
+
+
+def read_logs(max_lines: int = 60) -> str:
+    if not os.path.exists(LOG_PATH):
+        return ""
+    try:
+        with open(LOG_PATH, "r", encoding="utf-8", errors="replace") as f:
+            lines = f.readlines()
+        return "".join(lines[-max_lines:]).strip()
+    except OSError:
+        return ""
+
+
+def config_to_api(cfg: dict) -> dict:
+    try:
+        timeout_num = int(cfg.get("TIMEOUT", "8") or "8")
+    except ValueError:
+        timeout_num = 8
+    return {
+        "enabled": cfg.get("ENABLED", "1") == "1",
+        "username": cfg.get("USERNAME", ""),
+        "password": cfg.get("PASSWORD", ""),
+        "check_url": cfg.get("CHECK_URL", DEFAULTS["CHECK_URL"]),
+        "expected_body": cfg.get("EXPECTED_BODY", DEFAULTS["EXPECTED_BODY"]),
+        "timeout": timeout_num,
+    }
+
+
+def main() -> None:
+    method = os.environ.get("REQUEST_METHOD", "GET").upper()
+    try:
+        if method == "GET":
+            cfg = load_config()
+            respond({
+                "ok": True,
+                "config": config_to_api(cfg),
+                "status": get_status(),
+                "logs": read_logs(),
+            })
+            return
+
+        if method == "POST":
+            length = int(os.environ.get("CONTENT_LENGTH") or "0")
+            raw = sys.stdin.read(length) if length > 0 else "{}"
+            body = json.loads(raw or "{}")
+            action = body.get("action", "save")
+
+            if action == "save":
+                cfg = save_config(body)
+                output = ""
+                if body.get("test_now"):
+                    proc = subprocess.run(
+                        [LOGIN_BIN, "--force", "-v"],
+                        capture_output=True,
+                        text=True,
+                        timeout=20,
+                    )
+                    output = (proc.stdout or proc.stderr or "").strip()
+                respond({
+                    "ok": True,
+                    "message": "配置已保存",
+                    "config": config_to_api(cfg),
+                    "output": output,
+                    "status": get_status(),
+                    "logs": read_logs(),
+                })
+                return
+
+            if action == "login":
+                proc = subprocess.run(
+                    [LOGIN_BIN, "--force", "-v"],
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+                output = (proc.stdout or proc.stderr or "").strip()
+                respond({
+                    "ok": proc.returncode == 0,
+                    "code": proc.returncode,
+                    "output": output,
+                    "status": get_status(),
+                    "logs": read_logs(),
+                })
+                return
+
+            if action == "logout":
+                cfg = load_config()
+                if body.get("disable_auto", True):
+                    api_cfg = config_to_api(cfg)
+                    api_cfg["enabled"] = False
+                    cfg = save_config(api_cfg)
+                proc = subprocess.run(
+                    [LOGIN_BIN, "--logout", "-v"],
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+                output = (proc.stdout or proc.stderr or "").strip()
+                respond({
+                    "ok": proc.returncode == 0,
+                    "code": proc.returncode,
+                    "output": output,
+                    "config": config_to_api(cfg),
+                    "status": get_status(),
+                    "logs": read_logs(),
+                })
+                return
+
+            if action == "status":
+                respond({
+                    "ok": True,
+                    "status": get_status(),
+                    "logs": read_logs(),
+                })
+                return
+
+            if action == "clear_log":
+                try:
+                    with open(LOG_PATH, "w", encoding="utf-8") as f:
+                        f.write("")
+                except OSError:
+                    pass
+                respond({
+                    "ok": True,
+                    "message": "日志已清空",
+                    "logs": "",
+                })
+                return
+
+            respond({"ok": False, "error": f"不支持的操作: {action}"}, status="400 Bad Request")
+            return
+
+        respond({"ok": False, "error": "Method Not Allowed"}, status="405 Method Not Allowed")
+    except Exception as e:
+        respond({"ok": False, "error": str(e)}, status="400 Bad Request")
+
+
+if __name__ == "__main__":
+    main()
