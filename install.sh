@@ -41,7 +41,7 @@ chmod 644 /www/views/gl-sdk4-ui-campusauth.common.js /www/views/gl-sdk4-ui-campu
 if [ ! -f /etc/campus_auth.conf ]; then
   cat << "CONF" > /etc/campus_auth.conf
 # 校园网自动登录配置文件 (GL.iNet OpenWrt)
-# 可通过路由器管理后台「应用程序 -> 校园网自动登录」修改
+# 可通过路由器管理后台「应用程序 -> 自动认证」修改
 
 ENABLED=1
 USERNAME=""
@@ -98,5 +98,5 @@ grep -q /usr/bin/campus-login /etc/crontabs/root 2>/dev/null || { echo \"* * * *
 fi
 
 nginx -t && nginx -s reload
-echo "==> 安装完成！打开路由器后台「应用程序 -> 校园网自动登录」即可配置账号密码。"
+echo "==> 安装完成！打开路由器后台「应用程序 -> 自动认证」即可配置账号密码。"
 ' < "$TMP_TAR"
