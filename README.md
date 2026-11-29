@@ -1,4 +1,4 @@
-# GL.iNet 校园网自动登录插件 (`glinet-campus-auth`)
+# GL.iNet 校园网自动认证插件 (`glinet-sundray-auth`)
 
 为基于 OpenWrt 的 **GL.iNet 路由器**（实测机型：GL.iNet BE3600 / OpenWrt 23.05）增加**校园网 Web Portal 自动登录、断线自动重连、一键登出**以及**原生 GL.iNet 后台管理页面**。
 
@@ -24,8 +24,8 @@
 ## 快速安装
 
 ```bash
-git clone https://github.com/OAT233/glinet-campus-auth.git
-cd glinet-campus-auth
+git clone https://github.com/OAT233/glinet-sundray-auth.git
+cd glinet-sundray-auth
 bash install.sh
 ```
 
