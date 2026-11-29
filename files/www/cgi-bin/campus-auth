@@ -4,8 +4,11 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
+import urllib.parse
 
 CONF_PATH = "/etc/campus_auth.conf"
+STATE_PATH = "/etc/campus_portal_state.json"
 LOG_PATH = "/tmp/campus-login.log"
 LOGIN_BIN = "/usr/bin/campus-login"
 
@@ -47,6 +50,29 @@ def load_config() -> dict:
     except OSError:
         pass
     return cfg
+
+
+def load_portal_info() -> dict:
+    info = {"userip": "", "portal_host": "", "updated_at": ""}
+    if not os.path.exists(STATE_PATH):
+        return info
+    try:
+        with open(STATE_PATH, "r", encoding="utf-8") as f:
+            st = json.load(f)
+        if not isinstance(st, dict):
+            return info
+        url_para = st.get("url_para") or {}
+        info["userip"] = str(url_para.get("userip", "") or "")
+        portal_base = str(st.get("portal_base", "") or "")
+        if portal_base:
+            parsed = urllib.parse.urlsplit(portal_base)
+            info["portal_host"] = parsed.netloc
+        ts = st.get("updated_at")
+        if isinstance(ts, (int, float)) and ts > 0:
+            info["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
+    except Exception:
+        pass
+    return info
 
 
 def sanitize_single_line(val: str) -> str:
@@ -121,7 +147,7 @@ def get_status() -> dict:
         return {"state": "error", "label": "检测超时", "detail": str(e)}
 
 
-def read_logs(max_lines: int = 60) -> str:
+def read_logs(max_lines: int = 80) -> str:
     if not os.path.exists(LOG_PATH):
         return ""
     try:
@@ -155,6 +181,7 @@ def main() -> None:
             respond({
                 "ok": True,
                 "config": config_to_api(cfg),
+                "portal": load_portal_info(),
                 "status": get_status(),
                 "logs": read_logs(),
             })
@@ -181,6 +208,7 @@ def main() -> None:
                     "ok": True,
                     "message": "配置已保存",
                     "config": config_to_api(cfg),
+                    "portal": load_portal_info(),
                     "output": output,
                     "status": get_status(),
                     "logs": read_logs(),
@@ -199,6 +227,7 @@ def main() -> None:
                     "ok": proc.returncode == 0,
                     "code": proc.returncode,
                     "output": output,
+                    "portal": load_portal_info(),
                     "status": get_status(),
                     "logs": read_logs(),
                 })
@@ -222,6 +251,7 @@ def main() -> None:
                     "code": proc.returncode,
                     "output": output,
                     "config": config_to_api(cfg),
+                    "portal": load_portal_info(),
                     "status": get_status(),
                     "logs": read_logs(),
                 })
@@ -230,6 +260,7 @@ def main() -> None:
             if action == "status":
                 respond({
                     "ok": True,
+                    "portal": load_portal_info(),
                     "status": get_status(),
                     "logs": read_logs(),
                 })
