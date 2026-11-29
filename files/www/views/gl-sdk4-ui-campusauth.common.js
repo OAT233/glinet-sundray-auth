@@ -1,9 +1,9 @@
 (function () {
-  var STYLE_ID = "gl-campusauth-style-v3";
+  var STYLE_ID = "gl-campusauth-style-v4";
 
   function injectStyle() {
     if (typeof document === "undefined") return;
-    ["gl-campusauth-style", "gl-campusauth-style-v2"].forEach(function (id) {
+    ["gl-campusauth-style", "gl-campusauth-style-v2", "gl-campusauth-style-v3"].forEach(function (id) {
       var el = document.getElementById(id);
       if (el && el.parentNode) el.parentNode.removeChild(el);
     });
@@ -34,16 +34,21 @@
       ".ca-dot-ring { position: absolute; inset: 0; border-radius: 50%; background: currentColor; animation: ca-pulse 2.2s ease-out infinite; }",
       /* Overview 3-column metrics */
       ".ca-metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }",
-      ".ca-metric { position: relative; padding: 18px 20px; border-radius: 8px; background: var(--background-title, #f8fafc); border: 1px solid var(--divider, rgba(148,163,184,0.18)); display: flex; flex-direction: column; justify-content: space-between; gap: 10px; min-width: 0; transition: border-color 0.2s ease, transform 0.2s ease; }",
+      ".ca-metric { position: relative; overflow: hidden; padding: 18px 20px; border-radius: 8px; background: var(--background-title, #f8fafc); border: 1px solid var(--divider, rgba(148,163,184,0.18)); display: flex; flex-direction: column; justify-content: space-between; gap: 10px; min-width: 0; transition: border-color 0.2s ease; }",
       ".ca-metric:hover { border-color: var(--border, rgba(148,163,184,0.38)); }",
-      ".ca-metric-head { display: flex; align-items: center; gap: 7px; font-size: 12.5px; font-weight: 500; color: var(--text-weak, #64748b); }",
-      ".ca-metric-icon { width: 15px; height: 15px; flex-shrink: 0; opacity: 0.85; }",
-      ".ca-metric-value { font-size: 20px; font-weight: 700; line-height: 1.25; color: var(--text-strong, #0f172a); letter-spacing: -0.01em; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }",
+      ".ca-metric-bg { position: absolute; right: -8px; bottom: -14px; width: 88px; height: 88px; pointer-events: none; z-index: 0; opacity: 0.08; color: var(--text-weak, #64748b); transform: rotate(-6deg); transition: transform 0.25s ease, opacity 0.25s ease; }",
+      ".ca-metric:hover .ca-metric-bg { transform: rotate(-3deg) scale(1.04); opacity: 0.11; }",
+      ".ca-metric-bg.online { color: var(--success, #10b981); opacity: 0.1; }",
+      ".ca-metric-bg.portal { color: var(--warning, #d97706); opacity: 0.11; }",
+      ".ca-metric-bg.error { color: var(--error, #ef4444); opacity: 0.1; }",
+      ".ca-metric-bg.accent { color: var(--primary, #2563eb); opacity: 0.08; }",
+      ".ca-metric-head { position: relative; z-index: 1; font-size: 12.5px; font-weight: 500; color: var(--text-weak, #64748b); }",
+      ".ca-metric-value { position: relative; z-index: 1; font-size: 20px; font-weight: 700; line-height: 1.25; color: var(--text-strong, #0f172a); letter-spacing: -0.01em; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }",
       ".ca-metric-value.online { color: var(--success, #10b981); }",
       ".ca-metric-value.portal { color: var(--warning, #d97706); }",
       ".ca-metric-value.error { color: var(--error, #ef4444); }",
       ".ca-metric-value.paused { color: var(--text-weak, #64748b); }",
-      ".ca-metric-meta { display: flex; flex-direction: column; gap: 3px; font-size: 12.5px; line-height: 1.5; color: var(--text-weak, #64748b); font-variant-numeric: tabular-nums; }",
+      ".ca-metric-meta { position: relative; z-index: 1; display: flex; flex-direction: column; gap: 3px; font-size: 12.5px; line-height: 1.5; color: var(--text-weak, #64748b); font-variant-numeric: tabular-nums; }",
       ".ca-metric-line { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }",
       ".ca-metric-line-wrap { word-break: break-word; }",
       /* Buttons */
@@ -127,7 +132,7 @@
     document.head.appendChild(style);
   }
 
-  function svgIcon(h, paths, size, cls) {
+  function svgIcon(h, paths, size, cls, strokeWidth) {
     return h("svg", {
       staticClass: cls || "",
       attrs: {
@@ -136,7 +141,7 @@
         viewBox: "0 0 24 24",
         fill: "none",
         stroke: "currentColor",
-        "stroke-width": "2",
+        "stroke-width": String(strokeWidth || 2),
         "stroke-linecap": "round",
         "stroke-linejoin": "round",
         "aria-hidden": "true"
@@ -144,26 +149,26 @@
     }, paths);
   }
 
-  function renderGlobeIcon(h) {
+  function renderGlobeBg(h, toneClass) {
     return svgIcon(h, [
       h("circle", { attrs: { cx: "12", cy: "12", r: "10" } }),
       h("line", { attrs: { x1: "2", y1: "12", x2: "22", y2: "12" } }),
       h("path", { attrs: { d: "M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z" } })
-    ], 15, "ca-metric-icon");
+    ], 88, "ca-metric-bg " + (toneClass || ""), 1.35);
   }
 
-  function renderShieldIcon(h) {
+  function renderShieldBg(h, toneClass) {
     return svgIcon(h, [
       h("path", { attrs: { d: "M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" } }),
       h("polyline", { attrs: { points: "9 12 11 14 15 10" } })
-    ], 15, "ca-metric-icon");
+    ], 88, "ca-metric-bg " + (toneClass || ""), 1.35);
   }
 
-  function renderUserIcon(h) {
+  function renderUserBg(h) {
     return svgIcon(h, [
       h("path", { attrs: { d: "M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2" } }),
       h("circle", { attrs: { cx: "12", cy: "7", r: "4" } })
-    ], 15, "ca-metric-icon");
+    ], 88, "ca-metric-bg accent", 1.35);
   }
 
   function renderEyeIcon(h, visible) {
@@ -497,10 +502,8 @@
           h("div", { staticClass: "ca-metrics" }, [
             /* Metric 1: Connectivity */
             h("div", { staticClass: "ca-metric" }, [
-              h("div", { staticClass: "ca-metric-head" }, [
-                renderGlobeIcon(h),
-                h("span", "外网连通性")
-              ]),
+              renderGlobeBg(h, state),
+              h("div", { staticClass: "ca-metric-head" }, "外网连通性"),
               h("div", { staticClass: "ca-metric-value", class: state }, self.status.label || "检测中"),
               h("div", { staticClass: "ca-metric-meta" }, [
                 h("div", { staticClass: "ca-metric-line-wrap" },
@@ -512,10 +515,8 @@
             ]),
             /* Metric 2: Daemon status */
             h("div", { staticClass: "ca-metric" }, [
-              h("div", { staticClass: "ca-metric-head" }, [
-                renderShieldIcon(h),
-                h("span", "后台自动守护")
-              ]),
+              renderShieldBg(h, self.form.enabled ? "online" : ""),
+              h("div", { staticClass: "ca-metric-head" }, "后台自动守护"),
               h("div", {
                 staticClass: "ca-metric-value",
                 class: self.form.enabled ? "online" : "paused"
@@ -530,10 +531,8 @@
             ]),
             /* Metric 3: Session info (two clean lines) */
             h("div", { staticClass: "ca-metric" }, [
-              h("div", { staticClass: "ca-metric-head" }, [
-                renderUserIcon(h),
-                h("span", "认证会话信息")
-              ]),
+              renderUserBg(h),
+              h("div", { staticClass: "ca-metric-head" }, "认证会话信息"),
               h("div", { staticClass: "ca-metric-value" }, self.form.username ? self.form.username : "未设置账号"),
               h("div", { staticClass: "ca-metric-meta" }, [
                 h("div", { staticClass: "ca-metric-line" }, "出口 IP：" + (self.portal.userip || "待首次认证记录")),
